@@ -1,0 +1,11 @@
+{
+  "name": "outageradar-poller",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-23",
+  "triggers": {
+    // Every 5 minutes. To disable temporarily, set this to [] — commenting the
+    // line out does NOT disable the trigger (Cloudflare ignores JSONC comments
+    // here the same way, but leaves the last-deployed schedule active).
+    "crons": ["*/5 * * * *"]
+  }
+}
