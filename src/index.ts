@@ -1,9 +1,16 @@
-﻿import type { Env, VendorRow, PollResult, NormalizedStatus } from "./types";
+import type { Env, VendorRow, PollResult, NormalizedStatus } from "./types";
 import { resolveVendorStatus } from "./statusParsers";
 
 const DASHBOARD_URL = "https://outageradar-dashboard.vercel.app";
 
 const CONCURRENCY = 10;
+
+const MAX_SUPABASE_RETRIES = 4;
+const RETRYABLE_STATUS = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530]);
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function log(level: "info" | "warn" | "error", message: string, extra: Record<string, unknown> = {}): void {
   // One JSON line per event — greppable in `wrangler tail` and in the
@@ -12,29 +19,59 @@ function log(level: "info" | "warn" | "error", message: string, extra: Record<st
 }
 
 async function supabaseRequest<T>(env: Env, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${env.SUPABASE_URL}/rest/v1${path}`, {
-    ...init,
-    headers: {
-      // Supabase's current secret-key format (sb_secret_...) must travel in
-      // the `apikey` header ONLY. Also sending it as `authorization: Bearer`
-      // makes the platform try to parse it as a JWT and reject the request —
-      // that's how the legacy service_role key worked, not this one.
-      apikey: env.SUPABASE_SECRET_KEY,
-      "content-type": "application/json",
-      ...(init.headers ?? {}),
-    },
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Supabase ${init.method ?? "GET"} ${path} failed: HTTP ${res.status} ${body.slice(0, 600)}`);
+  let lastErr: Error = new Error("unreachable");
+  for (let attempt = 1; attempt <= MAX_SUPABASE_RETRIES; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(`${env.SUPABASE_URL}/rest/v1${path}`, {
+        ...init,
+        // Cloudflare Workers fetches to another Cloudflare-proxied zone
+        // (Supabase's own *.supabase.co is Cloudflare-fronted) occasionally
+        // hit a 530/"Origin DNS error" at Cloudflare's edge, unrelated to
+        // this origin's actual health — bypass any Workers-side response
+        // caching that could be pinning a bad edge result.
+        cache: "no-store",
+        headers: {
+          // Supabase's current secret-key format (sb_secret_...) must travel in
+          // the `apikey` header ONLY. Also sending it as `authorization: Bearer`
+          // makes the platform try to parse it as a JWT and reject the request —
+          // that's how the legacy service_role key worked, not this one.
+          apikey: env.SUPABASE_SECRET_KEY,
+          "content-type": "application/json",
+          ...(init.headers ?? {}),
+        },
+      });
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (attempt === MAX_SUPABASE_RETRIES) throw lastErr;
+      await sleep(2 ** attempt * 150 + Math.random() * 150);
+      continue;
+    }
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      lastErr = new Error(`Supabase ${init.method ?? "GET"} ${path} failed: HTTP ${res.status} ${body.slice(0, 600)}`);
+      if (RETRYABLE_STATUS.has(res.status) && attempt < MAX_SUPABASE_RETRIES) {
+        log("warn", "supabase request got a retryable edge error, retrying", {
+          path,
+          status: res.status,
+          attempt,
+        });
+        await sleep(2 ** attempt * 150 + Math.random() * 150);
+        continue;
+      }
+      throw lastErr;
+    }
+
+    // Every write below sends "Prefer: return=minimal", which tells PostgREST to
+    // send back an empty body — but not necessarily the same status code every
+    // time (e.g. 201 for an insert vs. 204 elsewhere). Checking for an empty
+    // body directly, instead of trusting one specific status code, means this
+    // doesn't break if the status code differs across endpoints or versions.
+    const text = await res.text();
+    return text.length === 0 ? (undefined as T) : (JSON.parse(text) as T);
   }
-  // Every write below sends "Prefer: return=minimal", which tells PostgREST to
-  // send back an empty body — but not necessarily the same status code every
-  // time (e.g. 201 for an insert vs. 204 elsewhere). Checking for an empty
-  // body directly, instead of trusting one specific status code, means this
-  // doesn't break if the status code differs across endpoints or versions.
-  const text = await res.text();
-  return text.length === 0 ? (undefined as T) : (JSON.parse(text) as T);
+  throw lastErr;
 }
 
 async function fetchAllVendors(env: Env): Promise<VendorRow[]> {
